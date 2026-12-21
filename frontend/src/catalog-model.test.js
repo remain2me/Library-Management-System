@@ -1,0 +1,31 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {changeCatalog,copyRows} from './catalog-model.js';
+const info={title:'New demo title',author:'Demo author',category:'CS',year:2025};
+const profiles={student:{loans:[],reservations:[]}};
+const add=(p=profiles)=>changeCatalog([],{type:'add',id:101,...info,count:2},p).list;
+test('catalog add, update and deletion change the shared demo list',()=>{
+ const list=add();
+ assert.equal(list.length,1); assert.equal(list[0].copies,2);
+ const edited=changeCatalog(list,{type:'edit',id:101,...info,title:'Updated title'},profiles);
+ assert.equal(edited.list[0].title,'Updated title');
+ assert.equal(edited.list[0].hideSeedOverview,true);
+ assert.equal(changeCatalog(edited.list,{type:'delete',id:101},profiles).list.length,0);
+ assert.ok(changeCatalog(list,{type:'add',id:102,...info,count:-1},profiles).error);
+ assert.ok(changeCatalog(list,{type:'add',id:102,...info,count:1},profiles).error);
+});
+test('physical copy statuses change stock and active holds are protected',()=>{
+ const p={student:{loans:[],reservations:[{kind:'hold',bookId:101,expiresAt:2000}]}};
+ const list=add();
+ let r=changeCatalog(list,{type:'copy-status',id:101,copyId:1,status:'maintenance'},p,1000);
+ assert.equal(r.list[0].copies,1);
+ assert.ok(changeCatalog(r.list,{type:'remove-copy',id:101,copyId:2},p,1000).error);
+ assert.ok(changeCatalog(r.list,{type:'delete',id:101},p,1000).error);
+ r=changeCatalog(r.list,{type:'add-copy',id:101},p,1000);
+ assert.equal(r.list[0].totalCopies,3);
+ assert.equal(copyRows(r.list[0]).at(-1).id,3);
+ r=changeCatalog(r.list,{type:'remove-copy',id:101,copyId:1},p,1000);
+ assert.equal(r.list[0].totalCopies,2);
+ const loan={student:{loans:[{id:101}],reservations:[]}};
+ assert.ok(changeCatalog(r.list,{type:'delete',id:101},loan,1000).error);
+});
