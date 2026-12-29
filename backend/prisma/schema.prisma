@@ -125,6 +125,7 @@ model Book {
   isIssuable    Boolean  @default(true)
   category      String?
   overview      String?
+  embedding Unsupported("vector(768)")?
   publishedYear Int?
   price         Decimal? @db.Decimal(10, 2)
   totalCopies   Int      @default(1)

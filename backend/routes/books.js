@@ -2,31 +2,29 @@ const express = require("express");
 const prisma = require("../db");
 const { authenticate, authorize } = require("../middleware/authMiddleware");
 const { generateBookOverview } = require("../services/bookOverview");
+const {
+  generateBookEmbedding,
+  generateQueryEmbedding,
+  toVectorLiteral,
+} = require("../services/bookEmbedding");
 
 const router = express.Router();
 const staffOnly = [authenticate, authorize("LIBRARIAN")];
 
 const ITEM_TYPES = ["BOOK", "JOURNAL", "MAGAZINE", "NEWSPAPER", "RARE"];
-const OVERVIEW_TIMEOUT_MS = 30000;
+const OVERVIEW_TIMEOUT_MS = 25000;
+const EMBEDDING_TIMEOUT_MS = 12000;
+const MAX_COSINE_DISTANCE = 0.45;
+const MIN_SEARCH_LENGTH = 2;
+const MAX_SEARCH_LENGTH = 300;
 
-// Ask the AI for an overview, but never wait more than 30 seconds.
-// Returns the text, or null if the AI failed or was too slow.
-async function overviewWithTimeout(book) {
+async function withTimeout(promise, timeoutMs) {
   let timer;
   const timeout = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(null), OVERVIEW_TIMEOUT_MS);
+    timer = setTimeout(() => resolve(null), timeoutMs);
   });
   try {
-        const text = await Promise.race([
-      generateBookOverview({
-        title: book.title,
-        author: book.author,
-        category: book.category,
-        publishedYear: book.publishedYear,
-      }),
-      timeout,
-    ]);
-    return text ? text.replace(/\*/g, "").trim() : null;
+    return await Promise.race([promise, timeout]);
   } catch {
     return null;
   } finally {
@@ -34,7 +32,68 @@ async function overviewWithTimeout(book) {
   }
 }
 
-// Turn the request body into clean book fields, or return an error message
+async function overviewWithTimeout(book) {
+  const text = await withTimeout(
+    generateBookOverview({
+      title: book.title,
+      author: book.author,
+      category: book.category,
+      publishedYear: book.publishedYear,
+    }),
+    OVERVIEW_TIMEOUT_MS
+  );
+  return text ? text.replace(/[*#`]+/g, "").replace(/\s+/g, " ").trim() : null;
+}
+
+async function saveBookEmbedding(book) {
+  const embedding = await withTimeout(
+    generateBookEmbedding(book),
+    EMBEDDING_TIMEOUT_MS
+  );
+  if (!embedding) return false;
+
+  try {
+    const vectorLiteral = toVectorLiteral(embedding);
+    await prisma.$executeRaw`
+      UPDATE "Book"
+      SET "embedding" = ${vectorLiteral}::vector
+      WHERE "id" = ${book.id}
+    `;
+    return true;
+  } catch (error) {
+    console.error("Failed to save book embedding:", error.message);
+    return false;
+  }
+}
+
+function isLikelyIsbn(query) {
+  if (!/^[0-9Xx-\s]+$/.test(query)) return false;
+  const compact = query.replace(/[-\s]/g, "");
+  return compact.length >= 10 && compact.length <= 13;
+}
+
+async function runKeywordSearch(q, category, limit) {
+  const where = {
+    OR: [
+      { title: { contains: q, mode: "insensitive" } },
+      { author: { contains: q, mode: "insensitive" } },
+      { category: { contains: q, mode: "insensitive" } },
+      { overview: { contains: q, mode: "insensitive" } },
+      { isbn: { contains: q, mode: "insensitive" } },
+    ],
+  };
+
+  if (category) {
+    where.category = { equals: category, mode: "insensitive" };
+  }
+
+  return prisma.book.findMany({
+    where,
+    orderBy: { title: "asc" },
+    take: limit,
+  });
+}
+
 function cleanBook(body) {
   const title = typeof body.title === "string" ? body.title.trim() : "";
   const author = typeof body.author === "string" ? body.author.trim() : "";
@@ -73,7 +132,6 @@ function cleanBook(body) {
   return { data };
 }
 
-// POST /api/books  -> add a book, then try to generate its overview
 router.post("/", staffOnly, async (req, res) => {
   const { data, error } = cleanBook(req.body ?? {});
   if (error) return res.status(400).json({ error });
@@ -87,35 +145,138 @@ router.post("/", staffOnly, async (req, res) => {
     return res.status(500).json({ error: "Could not add the book" });
   }
 
-  // The book is already saved. The overview is a bonus.
+  let overviewGenerated = false;
   const overview = await overviewWithTimeout(book);
   if (overview) {
-    book = await prisma.book.update({ where: { id: book.id }, data: { overview } });
+    try {
+      book = await prisma.book.update({ where: { id: book.id }, data: { overview } });
+      overviewGenerated = true;
+    } catch (e) {
+      console.error("Failed to save generated overview:", e.message);
+    }
   }
 
-  res.status(201).json({ book, overviewGenerated: Boolean(overview) });
+  const embeddingGenerated = await saveBookEmbedding(book);
+
+  return res.status(201).json({
+    book,
+    overviewGenerated,
+    embeddingGenerated,
+  });
 });
 
-// POST /api/books/:id/overview  -> (re)generate the overview for one book
 router.post("/:id/overview", staffOnly, async (req, res) => {
   const id = Number(req.params.id);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: "Invalid book id" });
-
-  let book = await prisma.book.findUnique({ where: { id } });
-  if (!book) return res.status(404).json({ error: "Book not found" });
-
-  const overview = await overviewWithTimeout(book);
-  if (!overview) {
-    return res.status(502).json({ error: "The AI could not write an overview right now, please try again" });
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "Invalid book id" });
   }
-  book = await prisma.book.update({ where: { id }, data: { overview } });
-  res.json({ book });
+
+  try {
+    let book = await prisma.book.findUnique({ where: { id } });
+    if (!book) return res.status(404).json({ error: "Book not found" });
+
+    const overview = await overviewWithTimeout(book);
+    if (!overview) {
+      return res.status(502).json({
+        error: "The AI could not write an overview right now, please try again",
+      });
+    }
+
+    book = await prisma.book.update({ where: { id }, data: { overview } });
+    const embeddingGenerated = await saveBookEmbedding(book);
+
+    return res.json({ book, embeddingGenerated });
+  } catch (error) {
+    console.error("Overview route error:", error);
+    return res.status(500).json({ error: "Could not update book overview" });
+  }
 });
 
-// GET /api/books?q=&category=&page=&limit=
+router.get("/search", authenticate, async (req, res) => {
+  const q = typeof req.query.q === "string" ? req.query.q.replace(/\s+/g, " ").trim() : "";
+  const category = typeof req.query.category === "string" ? req.query.category.trim() : "";
+  const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 5));
+
+  if (!q) {
+    return res.status(400).json({ error: "Search query (q) is required" });
+  }
+  if (q.length < MIN_SEARCH_LENGTH) {
+    return res.status(400).json({
+      error: `Search query must be at least ${MIN_SEARCH_LENGTH} characters`,
+    });
+  }
+  if (q.length > MAX_SEARCH_LENGTH) {
+    return res.status(400).json({
+      error: `Search query must be ${MAX_SEARCH_LENGTH} characters or fewer`,
+    });
+  }
+
+  try {
+    if (isLikelyIsbn(q)) {
+      const books = await runKeywordSearch(q, category, limit);
+      return res.json({ books, mode: "keyword", count: books.length });
+    }
+
+    const queryEmbedding = await withTimeout(
+      generateQueryEmbedding(q),
+      EMBEDDING_TIMEOUT_MS
+    );
+
+    if (queryEmbedding) {
+      try {
+        const vectorLiteral = toVectorLiteral(queryEmbedding);
+        const books = await prisma.$queryRaw`
+          SELECT
+            "id",
+            "title",
+            "author",
+            "isbn",
+            "itemType",
+            "isIssuable",
+            "category",
+            "overview",
+            "publishedYear",
+            "price",
+            "totalCopies",
+            "createdAt",
+            ROUND((1 - ("embedding" <=> ${vectorLiteral}::vector))::numeric, 4)::float AS "similarity"
+          FROM "Book"
+          WHERE "embedding" IS NOT NULL
+            AND (${category} = '' OR LOWER("category") = LOWER(${category}))
+            AND ("embedding" <=> ${vectorLiteral}::vector) < ${MAX_COSINE_DISTANCE}
+          ORDER BY "embedding" <=> ${vectorLiteral}::vector ASC
+          LIMIT ${limit}
+        `;
+
+        if (books.length > 0) {
+          return res.json({ books, mode: "semantic", count: books.length });
+        }
+
+        const keywordBooks = await runKeywordSearch(q, category, limit);
+        return res.json({
+          books: keywordBooks,
+          mode: keywordBooks.length > 0 ? "keyword_fallback" : "semantic",
+          count: keywordBooks.length,
+        });
+      } catch (error) {
+        console.error(
+          "Semantic search query failed, falling back to keyword search:",
+          error.message
+        );
+      }
+    }
+
+    const books = await runKeywordSearch(q, category, limit);
+    return res.json({ books, mode: "keyword_fallback", count: books.length });
+  } catch (error) {
+    console.error("Search route error:", error);
+    return res.status(500).json({ error: "Could not search books" });
+  }
+});
+
 router.get("/", authenticate, async (req, res) => {
-  const page = Math.max(1, parseInt(req.query.page) || 1);
-  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 20));
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
   const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
   const category = typeof req.query.category === "string" ? req.query.category.trim() : "";
 
@@ -129,20 +290,37 @@ router.get("/", authenticate, async (req, res) => {
   }
   if (category) where.category = { equals: category, mode: "insensitive" };
 
-  const [total, books] = await Promise.all([
-    prisma.book.count({ where }),
-    prisma.book.findMany({ where, orderBy: { title: "asc" }, skip: (page - 1) * limit, take: limit }),
-  ]);
-  res.json({ books, total, page, pages: Math.ceil(total / limit) });
+  try {
+    const [total, books] = await Promise.all([
+      prisma.book.count({ where }),
+      prisma.book.findMany({
+        where,
+        orderBy: { title: "asc" },
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+    return res.json({ books, total, page, pages: Math.ceil(total / limit) });
+  } catch (error) {
+    console.error("List books error:", error);
+    return res.status(500).json({ error: "Could not fetch books" });
+  }
 });
 
-// GET /api/books/:id
 router.get("/:id", authenticate, async (req, res) => {
   const id = Number(req.params.id);
-  if (!Number.isInteger(id)) return res.status(400).json({ error: "Invalid book id" });
-  const book = await prisma.book.findUnique({ where: { id } });
-  if (!book) return res.status(404).json({ error: "Book not found" });
-  res.json({ book });
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "Invalid book id" });
+  }
+
+  try {
+    const book = await prisma.book.findUnique({ where: { id } });
+    if (!book) return res.status(404).json({ error: "Book not found" });
+    return res.json({ book });
+  } catch (error) {
+    console.error("Get book error:", error);
+    return res.status(500).json({ error: "Could not fetch the book" });
+  }
 });
 
 module.exports = router;

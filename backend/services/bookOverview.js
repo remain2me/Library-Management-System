@@ -1,11 +1,23 @@
-
 const { GoogleGenAI } = require("@google/genai");
 
 let ai;
 
+const OVERVIEW_MODELS = [
+  ...new Set(
+    [
+      process.env.GEMINI_OVERVIEW_MODEL,
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3.8-flash",
+    ].filter(Boolean)
+  ),
+];
+
 const MIN_WORDS = 40;
 const MAX_WORDS = 60;
 const MAX_ATTEMPTS = 3;
+const ATTEMPT_TIMEOUT_MS = 12000;
+
 
 function getAIClient() {
   if (!process.env.GEMINI_API_KEY) {
@@ -15,56 +27,33 @@ function getAIClient() {
   if (!ai) {
     ai = new GoogleGenAI({
       apiKey: process.env.GEMINI_API_KEY,
+      httpOptions: { timeout: ATTEMPT_TIMEOUT_MS },
     });
   }
 
   return ai;
 }
 
-async function generateBookOverview(input = {}) {
-  const {
-    title,
-    author,
-    category,
-    publishedYear,
-  } = input ?? {};
+function withTimeout(promise, timeoutMs, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`${label} timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+  });
 
-  // Validate required metadata
-  if (
-    typeof title !== "string" ||
-    !title.trim() ||
-    typeof author !== "string" ||
-    !author.trim()
-  ) {
-    console.warn(
-      "Book overview skipped: title or author is missing or invalid."
-    );
+  return Promise.race([promise, timeout]).finally(() => {
+    clearTimeout(timer);
+  });
+}
 
-    return null;
-  }
+function sanitizeOverview(text) {
+  if (typeof text !== "string") return "";
+  return text.replace(/[*#`]+/g, "").replace(/\s+/g, " ").trim();
+}
 
-  const metadata = {
-    title: title.trim(),
-    author: author.trim(),
-    category:
-      typeof category === "string" && category.trim()
-        ? category.trim()
-        : "Not provided",
-    publishedYear: publishedYear ?? "Not provided",
-  };
-
-  try {
-    const client = getAIClient();
-
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      console.log(
-        `Generating overview for "${metadata.title}": ` +
-        `attempt ${attempt}/${MAX_ATTEMPTS}`
-      );
-
-      const response = await client.interactions.create({
-        model: "gemini-3.8-flash",
-        input: `
+function buildPrompt(metadata, retryFeedback) {
+  return `
 You are a professional librarian writing book overviews
 for an AI-enabled Library Management System.
 
@@ -94,55 +83,101 @@ RULES:
 
 Return only the overview paragraph.
 
-${
-  attempt > 1
-    ? `Your previous response was empty or did not meet the word-count requirement. This is attempt ${attempt} of ${MAX_ATTEMPTS}. Return a new overview containing 40–60 words.`
-    : ""
+${retryFeedback}
+`.trim();
 }
-`,
-      });
 
-      const overview = response.output_text?.trim();
+async function generateBookOverview(input = {}) {
+  const { title, author, category, publishedYear } = input ?? {};
 
-      if (!overview) {
-        console.warn(
-          `Attempt ${attempt}: Gemini returned an empty response.`
-        );
-        continue;
-      }
-
-      const wordCount = overview.split(/\s+/).length;
-
-      if (wordCount < MIN_WORDS || wordCount > MAX_WORDS) {
-        console.warn(
-          `Attempt ${attempt}: Invalid word count (${wordCount}). ` +
-          `Expected ${MIN_WORDS}-${MAX_WORDS} words.`
-        );
-        continue;
-      }
-
-      console.log(
-        `Overview generated successfully (${wordCount} words).`
-      );
-
-      // Return only the overview string
-      return overview;
-    }
-
+  if (
+    typeof title !== "string" ||
+    !title.trim() ||
+    typeof author !== "string" ||
+    !author.trim()
+  ) {
     console.warn(
-      `Book overview generation failed for "${metadata.title}": ` +
-      `empty or invalid-length output after ${MAX_ATTEMPTS} attempts.`
+      "Book overview skipped: title or author is missing or invalid."
     );
-
-    return null;
-  } catch (error) {
-    console.error(
-      `Book overview API error for "${metadata.title}":`,
-      error.message
-    );
-
     return null;
   }
+
+  const hasYear =
+    publishedYear !== null &&
+    publishedYear !== undefined &&
+    String(publishedYear).trim() !== "";
+
+  const metadata = {
+    title: title.trim(),
+    author: author.trim(),
+    category:
+      typeof category === "string" && category.trim()
+        ? category.trim()
+        : "Not provided",
+    publishedYear: hasYear ? publishedYear : "Not provided",
+  };
+
+  let client;
+  try {
+    client = getAIClient();
+  } catch (error) {
+    console.error("Book overview client error:", error.message);
+    return null;
+  }
+
+  for (const model of OVERVIEW_MODELS) {
+    let retryFeedback = "";
+
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      console.log(
+        `Generating overview for "${metadata.title}" [${model}]: attempt ${attempt}/${MAX_ATTEMPTS}`
+      );
+
+      try {
+        const response = await withTimeout(
+          client.models.generateContent({
+            model,
+            contents: buildPrompt(metadata, retryFeedback),
+          }),
+          ATTEMPT_TIMEOUT_MS,
+          `Book overview API (${model})`
+        );
+
+        const overview = sanitizeOverview(response?.text);
+
+        if (!overview) {
+          console.warn(`[${model}] Attempt ${attempt}: Gemini returned an empty response.`);
+          retryFeedback = `Your previous response was empty. This is attempt ${attempt + 1} of ${MAX_ATTEMPTS}. Return a new overview containing ${MIN_WORDS}-${MAX_WORDS} words.`;
+          continue;
+        }
+
+        const wordCount = overview.split(/\s+/).length;
+
+        if (wordCount < MIN_WORDS || wordCount > MAX_WORDS) {
+          console.warn(
+            `[${model}] Attempt ${attempt}: Invalid word count (${wordCount}). Expected ${MIN_WORDS}-${MAX_WORDS} words.`
+          );
+          retryFeedback = `Your previous response had ${wordCount} words, which is outside the required ${MIN_WORDS}-${MAX_WORDS} word limit. This is attempt ${attempt + 1} of ${MAX_ATTEMPTS}. Rewrite it to contain strictly ${MIN_WORDS}-${MAX_WORDS} words.`;
+          continue;
+        }
+
+        console.log(`Overview generated successfully with ${model} (${wordCount} words).`);
+        return overview;
+      } catch (error) {
+        console.error(
+          `Book overview API error for "${metadata.title}" [${model}]:`,
+          error.message
+        );
+        // Move immediately to the next fallback model on API/timeout error
+        break;
+      }
+    }
+  }
+
+  console.warn(
+    `Book overview generation failed for "${metadata.title}" across all models.`
+  );
+  return null;
 }
 
 module.exports = { generateBookOverview };
