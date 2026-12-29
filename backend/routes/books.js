@@ -7,6 +7,10 @@ const {
   generateQueryEmbedding,
   toVectorLiteral,
 } = require("../services/bookEmbedding");
+const {
+  getPersonalizedRecommendations,
+  getSimilarBooks,
+} = require("../services/bookRecommendation");
 
 const router = express.Router();
 const staffOnly = [authenticate, authorize("LIBRARIAN")];
@@ -271,6 +275,40 @@ router.get("/search", authenticate, async (req, res) => {
   } catch (error) {
     console.error("Search route error:", error);
     return res.status(500).json({ error: "Could not search books" });
+  }
+});
+
+router.get("/recommendations", authenticate, async (req, res) => {
+  const userId = Number(req.user && req.user.id);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(401).json({ error: "Please log in first" });
+  }
+
+  try {
+    const result = await getPersonalizedRecommendations(userId, {
+      limit: req.query.limit,
+      category: req.query.category,
+    });
+    return res.json(result);
+  } catch (error) {
+    console.error("Recommendations route error:", error);
+    return res.status(500).json({ error: "Could not fetch recommendations" });
+  }
+});
+
+router.get("/:id/similar", authenticate, async (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    return res.status(400).json({ error: "Invalid book id" });
+  }
+
+  try {
+    const result = await getSimilarBooks(id, { limit: req.query.limit });
+    if (!result) return res.status(404).json({ error: "Book not found" });
+    return res.json(result);
+  } catch (error) {
+    console.error("Similar books route error:", error);
+    return res.status(500).json({ error: "Could not fetch similar books" });
   }
 });
 
